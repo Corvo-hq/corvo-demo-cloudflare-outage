@@ -1,0 +1,13 @@
+{
+  "name": "corvo-demo-cloudflare-outage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimal backend demo reproducing the regex catastrophic-backtracking root cause of the Cloudflare 2019-07-02 outage, built to demo Corvo's incident response.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,99 @@
+# corvo-demo-cloudflare-outage
+
+一個純 backend 的 demo 服務，用來在 DevOps Taiwan Meetup 現場重現
+[Cloudflare 2019-07-02 outage](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/) 的**根因**：
+一條 WAF 規則裡的正則表達式，在特定輸入下會觸發 **catastrophic backtracking**，
+把單一 worker 的 CPU 吃到 100%，連帶讓同一個 process 上其他所有請求（包含健康檢查）一起卡住，
+最終在外部看到大量 502。
+
+用來 demo 給 [Corvo](https://corvo.ai) 測試：這個 repo 只負責「製造事故」，不含任何事故處理邏輯。
+
+## 根因
+
+```
+/(?:(?:"|'|\]|\}|\\|\d|(?:nan|infinity|true|false|null|undefined|symbol|math)|`|-|\+)+[)]*;?((?:\s|-|~|!|\{\}|\|\||\+)*.*(?:.*=.*)))/i
+```
+
+這是 Cloudflare 在自家 postmortem 中揭露的規則片段（見 [server.js](server.js) 內的完整版本與註解）。
+關鍵在尾端的 `.*.*=.*`：兩個沒有錨定的 `.*` 通配符，接在一個字面 `=` 之前。
+一旦輸入裡沒有可以讓 `=` 匹配成功的位置，backtracking 引擎就必須窮舉所有把字串切給前面兩個 `.*` 的方式，
+成本隨輸入長度非線性暴增。當時 Cloudflare 把這條規則推到全球所有機器後，
+全球流量中湊巧命中這個 pattern 的請求讓所有機器 CPU 同時衝頂。
+
+本 repo 用 Node.js 內建的正則引擎（V8 Irregexp，跟 Cloudflare 當年用的 PCRE 一樣是 backtracking 引擎，
+不是 RE2 那種保證 linear-time 的引擎）忠實重現同一個現象。
+
+參考資料：
+- https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/
+- https://blog.cloudflare.com/cloudflare-outage/
+
+## API
+
+零依賴，只用 Node.js 內建 `http` module。
+
+| Endpoint | 說明 |
+|---|---|
+| `GET /` | 服務說明、endpoint 列表、建議的 demo 參數 |
+| `GET /healthz` | 立即回應，用來在攻擊期間對照「這個 process 是不是被卡住了」 |
+| `GET /waf/attack?n=<int>` | 現場 demo 用：組出 `"1" + "x".repeat(n)`（刻意不含 `=`）丟給規則跑，回傳耗時 |
+| `POST /waf/scan` | body `{"payload": "<string>"}`，直接把任意字串丟給規則跑 |
+
+單一 payload 上限 300,000 字元（純安全閥，避免真的卡死到需要重啟才能收尾）。
+
+## 本地測試
+
+```bash
+node server.js
+# 另一個 terminal
+curl "http://localhost:8080/waf/attack?n=1000"     # ~instant，基準線
+curl "http://localhost:8080/waf/attack?n=20000"    # ~0.6s，開始有感
+curl "http://localhost:8080/waf/attack?n=50000"    # ~3-4s，明顯卡頓
+curl "http://localhost:8080/waf/attack?n=100000"   # 直接卡死這個 process
+```
+
+在打 `n=100000` 的同時，在第三個 terminal 跑：
+
+```bash
+while true; do curl -w "%{http_code} %{time_total}s\n" -o /dev/null -s http://localhost:8080/healthz; sleep 0.5; done
+```
+
+會看到 `/healthz` 在攻擊請求跑完之前完全沒有回應——因為 Node.js 是單執行緒，
+regex backtracking 是同步、CPU-bound 的運算，會整個佔住 event loop，這正是
+「一條壞規則讓全部流量一起噴」的核心機制。
+
+## 部署到 Cloud Run（`corvo-ai` project）
+
+```bash
+./deploy.sh
+```
+
+預設部署到 `corvo-ai` project 的 `asia-east1`（台灣），`--allow-unauthenticated`
+（現場要直接 curl，不想處理 auth token）、`--cpu=1`（維持單核心，CPU 衝頂效果才明顯）、
+`--timeout=60`（打大 n 值時會被平台判定 504，重現真實世界看到的「閘道錯誤」symptom）、
+`--max-instances=3`（避免現場手滑一直打，autoscale 把帳單炸掉）。
+
+也可以手動指定其他 project/region/service 名稱：
+
+```bash
+PROJECT_ID=corvo-ai REGION=asia-east1 SERVICE=corvo-demo-cloudflare-outage ./deploy.sh
+```
+
+部署完會印出 service URL，把上面本地測試的 `localhost:8080` 換成這個 URL 即可在雲端重現同一件事。
+
+## 現場 demo 腳本建議
+
+1. 打 `GET /` 讓觀眾看到這是什麼、根因是什麼。
+2. 打 `/waf/attack?n=1000` 證明服務本身沒問題。
+3. 開一個 terminal 跑 `/healthz` 迴圈當作「其他正常流量」的代表。
+4. 打 `/waf/attack?n=100000`，現場看 `/healthz` 一起卡住、最後打大 n 值的請求逾時／504。
+5. 帶回 Cloudflare 當年的 MTTR：27 分鐘裡「發現問題→全域關閉 WAF」的判斷，
+   對照如果有 Corvo 在，AI 能多快把「CPU 衝頂 + 全域同時噴」定位到同一條剛推上去的規則。
+
+## 用完之後
+
+這是一個公開、無認證的 endpoint，不含任何機密資料，但會故意消耗 CPU。
+Demo 結束後建議刪除服務：
+
+```bash
+gcloud run services delete corvo-demo-cloudflare-outage --project corvo-ai --region asia-east1
+```
