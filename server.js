@@ -44,7 +44,9 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const instance = process.env.K_REVISION || 'local';
 
-  if (url.pathname === '/healthz') {
+  // Note: "/healthz" is intercepted by Google's frontend on Cloud Run and
+  // never reaches this container, so the liveness probe lives at "/ping".
+  if (url.pathname === '/ping') {
     return sendJson(res, 200, { status: 'ok', instance, uptimeSec: process.uptime() });
   }
 
@@ -60,7 +62,7 @@ const server = http.createServer((req, res) => {
         'https://blog.cloudflare.com/cloudflare-outage/',
       ],
       endpoints: {
-        'GET /healthz': 'liveness check, always instant',
+        'GET /ping': 'liveness check, always instant',
         'POST /waf/scan': 'body: {"payload": "<string>"} — runs the vulnerable WAF regex against payload',
         'GET /waf/attack?n=<int>': 'convenience: builds "1" + "x".repeat(n) (no "=") and runs the same scan',
       },

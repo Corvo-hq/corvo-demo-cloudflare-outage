@@ -34,7 +34,7 @@
 | Endpoint | 說明 |
 |---|---|
 | `GET /` | 服務說明、endpoint 列表、建議的 demo 參數 |
-| `GET /healthz` | 立即回應，用來在攻擊期間對照「這個 process 是不是被卡住了」 |
+| `GET /ping` | 立即回應，用來在攻擊期間對照「這個 process 是不是被卡住了」 |
 | `GET /waf/attack?n=<int>` | 現場 demo 用：組出 `"1" + "x".repeat(n)`（刻意不含 `=`）丟給規則跑，回傳耗時 |
 | `POST /waf/scan` | body `{"payload": "<string>"}`，直接把任意字串丟給規則跑 |
 
@@ -54,10 +54,10 @@ curl "http://localhost:8080/waf/attack?n=100000"   # 直接卡死這個 process
 在打 `n=100000` 的同時，在第三個 terminal 跑：
 
 ```bash
-while true; do curl -w "%{http_code} %{time_total}s\n" -o /dev/null -s http://localhost:8080/healthz; sleep 0.5; done
+while true; do curl -w "%{http_code} %{time_total}s\n" -o /dev/null -s http://localhost:8080/ping; sleep 0.5; done
 ```
 
-會看到 `/healthz` 在攻擊請求跑完之前完全沒有回應——因為 Node.js 是單執行緒，
+會看到 `/ping` 在攻擊請求跑完之前完全沒有回應——因為 Node.js 是單執行緒，
 regex backtracking 是同步、CPU-bound 的運算，會整個佔住 event loop，這正是
 「一條壞規則讓全部流量一起噴」的核心機制。
 
@@ -84,8 +84,8 @@ PROJECT_ID=corvo-ai REGION=asia-east1 SERVICE=corvo-demo-cloudflare-outage ./dep
 
 1. 打 `GET /` 讓觀眾看到這是什麼、根因是什麼。
 2. 打 `/waf/attack?n=1000` 證明服務本身沒問題。
-3. 開一個 terminal 跑 `/healthz` 迴圈當作「其他正常流量」的代表。
-4. 打 `/waf/attack?n=100000`，現場看 `/healthz` 一起卡住、最後打大 n 值的請求逾時／504。
+3. 開一個 terminal 跑 `/ping` 迴圈當作「其他正常流量」的代表。
+4. 打 `/waf/attack?n=100000`，現場看 `/ping` 一起卡住、最後打大 n 值的請求逾時／504。
 5. 帶回 Cloudflare 當年的 MTTR：27 分鐘裡「發現問題→全域關閉 WAF」的判斷，
    對照如果有 Corvo 在，AI 能多快把「CPU 衝頂 + 全域同時噴」定位到同一條剛推上去的規則。
 
