@@ -18,6 +18,12 @@ gcloud builds submit . \
   --region "$REGION" \
   --tag "$IMAGE"
 
+# --max-instances=1 is load-bearing for the demo: Cloud Run will otherwise
+# autoscale to multiple instances under concurrent traffic, and requests to
+# /ping can land on a *different* idle instance than the one stuck running
+# the attack regex — making the collateral-damage effect invisible. Pinning
+# to one instance forces every request onto the same process, same as the
+# single-worker blast radius this demo is reproducing.
 gcloud run deploy "$SERVICE" \
   --image "$IMAGE" \
   --project "$PROJECT_ID" \
@@ -27,7 +33,7 @@ gcloud run deploy "$SERVICE" \
   --concurrency=40 \
   --cpu=1 \
   --memory=256Mi \
-  --max-instances=3
+  --max-instances=1
 
 gcloud run services describe "$SERVICE" \
   --project "$PROJECT_ID" \

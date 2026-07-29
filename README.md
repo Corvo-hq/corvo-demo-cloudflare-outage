@@ -70,7 +70,9 @@ regex backtracking 是同步、CPU-bound 的運算，會整個佔住 event loop�
 預設部署到 `corvo-ai` project 的 `asia-east1`（台灣），`--allow-unauthenticated`
 （現場要直接 curl，不想處理 auth token）、`--cpu=1`（維持單核心，CPU 衝頂效果才明顯）、
 `--timeout=60`（打大 n 值時會被平台判定 504，重現真實世界看到的「閘道錯誤」symptom）、
-`--max-instances=3`（避免現場手滑一直打，autoscale 把帳單炸掉）。
+`--max-instances=1`（**這個很關鍵**：Cloud Run 預設會 autoscale，`/ping` 的流量可能被導去另一台
+閒置的 instance，看不出「同一個 process 被卡住」的效果；鎖死一台，才能保證所有請求共用同一個
+event loop，跟原始事故裡「同一個 worker」的故事一致）。
 
 也可以手動指定其他 project/region/service 名稱：
 
@@ -82,11 +84,57 @@ PROJECT_ID=corvo-ai REGION=asia-east1 SERVICE=corvo-demo-cloudflare-outage ./dep
 
 ## 現場 demo 腳本建議
 
-1. 打 `GET /` 讓觀眾看到這是什麼、根因是什麼。
-2. 打 `/waf/attack?n=1000` 證明服務本身沒問題。
-3. 開一個 terminal 跑 `/ping` 迴圈當作「其他正常流量」的代表。
-4. 打 `/waf/attack?n=100000`，現場看 `/ping` 一起卡住、最後打大 n 值的請求逾時／504。
-5. 帶回 Cloudflare 當年的 MTTR：27 分鐘裡「發現問題→全域關閉 WAF」的判斷，
+先設定好要打的 URL（本機測試用 `http://localhost:8080`，現場用部署後印出的 Cloud Run URL）：
+
+```bash
+export URL="https://corvo-demo-cloudflare-outage-685714153827.asia-east1.run.app"
+```
+
+**注意**：以下大部分指令單獨執行都只會回 `200 OK`（只是比較慢），不會直接看到「錯誤」——
+要嘛需要第二個 terminal 同時觀察，要嘛要打到夠大的 n 讓它撞平台逾時。兩種都準備好比較保險。
+
+1. 開場，讓觀眾看到這是什麼、根因是什麼：
+   ```bash
+   curl -s "$URL/" | jq
+   ```
+2. 證明服務本身沒問題（基準線）：
+   ```bash
+   curl -s "$URL/waf/attack?n=1000"
+   ```
+3. 開第二個 terminal，跑正常流量對照組，攻擊期間持續打：
+   ```bash
+   while true; do curl -w "%{http_code} %{time_total}s\n" -o /dev/null -s "$URL/ping"; sleep 0.5; done
+   ```
+4. 回到第一個 terminal，秀延遲隨 payload 長度非線性暴增：
+   ```bash
+   curl -s "$URL/waf/attack?n=1000"
+   curl -s "$URL/waf/attack?n=20000"
+   curl -s "$URL/waf/attack?n=50000"
+   ```
+5. **主秀**：打下去讓它卡死，馬上回頭看步驟 3 的視窗——會有一次 `/ping` 卡在那裡跟攻擊請求一起等，
+   等攻擊請求跑完才突然一次回應：
+   ```bash
+   curl -w "\nHTTP %{http_code} in %{time_total}s\n" "$URL/waf/attack?n=100000"
+   ```
+6. **備用（單一指令就能看到真的 HTTP 錯誤，不需要第二個 terminal）**：payload 大到讓單一請求
+   本身撞到 Cloud Run 的 60 秒 request timeout，平台直接回 504：
+   ```bash
+   curl -s -m 90 -w "\nHTTP %{http_code} in %{time_total}s\n" "$URL/waf/attack?n=250000"
+   # 實測：HTTP 504 in 60.06s，body 是 "upstream request timeout"
+   ```
+   **⚠️ 這個指令比 n=100000 危險，現場慎用**：Cloud Run 的 60 秒 timeout 只是讓「client 端」放棄等待、
+   回你一個 504——它**不會**真的中止 container 裡還在跑的那個同步 regex 計算（V8 執行到一半的
+   `regex.test()` 沒辦法被外部中斷）。實測觀察到：client 在 60 秒收到 504 之後，那個 instance 還在背景
+   繼續吃 CPU 跑那個 regex，導致接下來一段不確定長度的時間（實測約 1 分鐘上下）裡，包含 `/ping`
+   在內的所有新請求都會被卡住或直接 `429`，直到背景那個計算真的跑完才恢復正常。
+   這其實是更貼近史實的重現（Cloudflare 那次的核心問題就是「CPU 被佔住、沒辦法被簡單中止」），
+   但代表打完這個指令後，服務會有一段時間「看起來壞掉」——**建議留到 demo 的最後一步**，
+   不要在中間插這個，以免後面的橋段也被卡住。如果真的卡太久等不到恢復，重新部署一次
+   （`./deploy.sh`）會把流量切到新的 instance，立刻恢復可用：
+   ```bash
+   ./deploy.sh
+   ```
+7. 帶回 Cloudflare 當年的 MTTR：27 分鐘裡「發現問題→全域關閉 WAF」的判斷，
    對照如果有 Corvo 在，AI 能多快把「CPU 衝頂 + 全域同時噴」定位到同一條剛推上去的規則。
 
 ## 用完之後
