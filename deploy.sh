@@ -29,11 +29,12 @@ gcloud run deploy "$SERVICE" \
   --project "$PROJECT_ID" \
   --region "$REGION" \
   --allow-unauthenticated \
-  --timeout=60 \
+  --timeout=300 \
   --concurrency=40 \
   --cpu=1 \
-  --memory=256Mi \
-  --max-instances=1
+  --memory=512Mi \
+  --max-instances=1 \
+  --set-env-vars=REGEX_TIMEOUT_MS=30000
 
 gcloud run services describe "$SERVICE" \
   --project "$PROJECT_ID" \

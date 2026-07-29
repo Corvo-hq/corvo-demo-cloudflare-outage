@@ -1,23 +1,39 @@
 'use strict';
 
 const http = require('http');
+const { Worker } = require('worker_threads');
+const path = require('path');
 
 const PORT = process.env.PORT || 8080;
 const MAX_PAYLOAD_CHARS = 300000;
+const REGEX_TIMEOUT_MS = parseInt(process.env.REGEX_TIMEOUT_MS || '30000', 10);
 
-// Reproduced from Cloudflare's own postmortem of the 2019-07-02 outage:
-// https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/
-// Deployed as a WAF "XSS protection" managed rule. The `.*.*=.*` fragment
-// near the end is the culprit: two unanchored `.*` wildcards ahead of a
-// literal `=` force the backtracking engine to retry an enormous number of
-// ways to split the string once no `=` is found in it.
-const WAF_XSS_RULE = /(?:(?:"|'|\]|\}|\\|\d|(?:nan|infinity|true|false|null|undefined|symbol|math)|`|-|\+)+[)]*;?((?:\s|-|~|!|\{\}|\|\||\+)*.*(?:.*=.*)))/i;
+// Run the vulnerable WAF regex in a worker thread with a hard timeout.
+// This prevents a single regex from stalling the entire Node.js process.
+// If the worker doesn't complete within REGEX_TIMEOUT_MS, it's terminated
+// and we return a controlled error response.
+function scanWithTimeout(payload) {
+  return new Promise((resolve, reject) => {
+    const workerPath = path.join(__dirname, 'worker.js');
+    const worker = new Worker(workerPath);
 
-function scan(payload) {
-  const start = process.hrtime.bigint();
-  const matched = WAF_XSS_RULE.test(payload);
-  const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
-  return { matched, elapsedMs, payloadLength: payload.length };
+    const timer = setTimeout(() => {
+      worker.terminate();
+      reject(new Error('REGEX_TIMEOUT'));
+    }, REGEX_TIMEOUT_MS);
+
+    worker.on('message', (result) => {
+      clearTimeout(timer);
+      resolve(result);
+    });
+
+    worker.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    worker.postMessage(payload);
+  });
 }
 
 function sendJson(res, status, body) {
@@ -44,8 +60,6 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const instance = process.env.K_REVISION || 'local';
 
-  // Note: "/healthz" is intercepted by Google's frontend on Cloud Run and
-  // never reaches this container, so the liveness probe lives at "/ping".
   if (url.pathname === '/ping') {
     return sendJson(res, 200, { status: 'ok', instance, uptimeSec: process.uptime() });
   }
@@ -55,8 +69,9 @@ const server = http.createServer((req, res) => {
       name: 'corvo-demo-cloudflare-outage',
       about:
         'Reproduces the root cause of the Cloudflare 2019-07-02 outage: a WAF regex rule ' +
-        'vulnerable to catastrophic backtracking, which pegs CPU and stalls every other ' +
-        'request on the same single-threaded worker.',
+        'vulnerable to catastrophic backtracking. Now uses worker_threads with a hard timeout ' +
+        'to prevent stalling the entire process.',
+      timeout: `${REGEX_TIMEOUT_MS}ms`,
       sources: [
         'https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/',
         'https://blog.cloudflare.com/cloudflare-outage/',
@@ -70,7 +85,7 @@ const server = http.createServer((req, res) => {
         'n=1000': '~instant (baseline)',
         'n=20000': '~0.6s',
         'n=50000': '~3-4s',
-        'n=100000+': 'stalls the whole process (CPU pegged, mirrors the real 502s)',
+        'n=100000+': 'may timeout, returns controlled error instead of stalling process',
       },
     });
   }
@@ -79,8 +94,21 @@ const server = http.createServer((req, res) => {
     const requested = parseInt(url.searchParams.get('n') || '1000', 10);
     const n = Math.min(Number.isFinite(requested) ? Math.max(requested, 0) : 1000, MAX_PAYLOAD_CHARS);
     const payload = '1' + 'x'.repeat(n);
-    const result = scan(payload);
-    return sendJson(res, 200, { input: `"1" + "x"*${n}`, ...result });
+
+    scanWithTimeout(payload)
+      .then((result) => sendJson(res, 200, { input: `"1" + "x"*${n}`, ...result }))
+      .catch((err) => {
+        if (err.message === 'REGEX_TIMEOUT') {
+          return sendJson(res, 504, {
+            error: 'regex_timeout',
+            message: `Regex execution exceeded ${REGEX_TIMEOUT_MS}ms timeout`,
+            input: `"1" + "x"*${n}`,
+            payloadLength: n,
+          });
+        }
+        sendJson(res, 500, { error: 'internal_error', message: err.message });
+      });
+    return;
   }
 
   if (url.pathname === '/waf/scan' && req.method === 'POST') {
@@ -95,8 +123,18 @@ const server = http.createServer((req, res) => {
       if (payload.length > MAX_PAYLOAD_CHARS) {
         return sendJson(res, 400, { error: `payload too large, max ${MAX_PAYLOAD_CHARS} chars` });
       }
-      const result = scan(payload);
-      return sendJson(res, 200, result);
+      scanWithTimeout(payload)
+        .then((result) => sendJson(res, 200, result))
+        .catch((err) => {
+          if (err.message === 'REGEX_TIMEOUT') {
+            return sendJson(res, 504, {
+              error: 'regex_timeout',
+              message: `Regex execution exceeded ${REGEX_TIMEOUT_MS}ms timeout`,
+              payloadLength: payload.length,
+            });
+          }
+          sendJson(res, 500, { error: 'internal_error', message: err.message });
+        });
     });
   }
 
@@ -104,5 +142,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`corvo-demo-cloudflare-outage listening on :${PORT}`);
+  console.log(`corvo-demo-cloudflare-outage listening on :${PORT} (regex timeout: ${REGEX_TIMEOUT_MS}ms)`);
 });
