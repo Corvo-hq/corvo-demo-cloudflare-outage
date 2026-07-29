@@ -137,6 +137,41 @@ export URL="https://corvo-demo-cloudflare-outage-685714153827.asia-east1.run.app
 7. 帶回 Cloudflare 當年的 MTTR：27 分鐘裡「發現問題→全域關閉 WAF」的判斷，
    對照如果有 Corvo 在，AI 能多快把「CPU 衝頂 + 全域同時噴」定位到同一條剛推上去的規則。
 
+## 真正的 fix（`server.safe.js`）
+
+Corvo 第一次看到這個服務噴錯時，讀到 README 說「這是 demo、故意的」，就只開了一個 PR 加
+`.corvo.yml` 把告警設成忽略——這其實不對：即使是刻意製造的 demo，底層那個 regex 還是一個真的
+漏洞，應該要有能力提出真正的修法，而不是看到「demo」兩個字就放棄治療。
+
+`server.safe.js` 是同一組 API、同一條 WAF 規則的另一個實作，差別在於怎麼跑這條規則：
+
+- `server.js`（預設、demo 用）：regex 在 main thread 上同步跑，跑多久就佔用 event loop 多久，
+  沒有任何機制可以中途中止一個已經開始的 `regex.test()`。
+- `server.safe.js`（fix）：同一條規則丟到 `worker_thread` 裡跑，並給一個硬性時間預算
+  （預設 `SCAN_TIMEOUT_MS=200`，可用環境變數調整）。超過預算就直接 `worker.terminate()`
+  把這個 worker 砍掉，回傳 `{ aborted: true }`，主 process 完全不受影響。
+
+這對應到 Cloudflare 當年 postmortem 裡真正的長期修法：不是把那一條 regex 手動改安全
+（未來還會有其他人寫出一樣危險的規則），而是把整個 WAF 引擎換成「單一規則的執行時間有上限、
+可以被平台強制中止」的架構。`server.safe.js` 在小尺度上重現同一個概念。
+
+實測差異（同一個 n=100000 payload，之前讓 `server.js` 卡 ~15 秒、`/ping` 一起卡住）：
+
+```bash
+node server.safe.js
+curl "http://localhost:8080/waf/attack?n=100000"
+# {"aborted": true, "elapsedMs": ~200, "note": "scan aborted after 200ms budget ..."}
+# 200ms 就回應，且同時間打 /ping 完全不受影響（<3ms）
+```
+
+想把這個版本也部署上去、跟原本會噴錯的版本並排展示，可以開一個獨立的 Cloud Run service
+（不會動到 `corvo-demo-cloudflare-outage` 這個 demo 本體）：
+
+```bash
+./deploy-safe.sh
+# 預設部署成 corvo-demo-cloudflare-outage-fixed
+```
+
 ## 用完之後
 
 這是一個公開、無認證的 endpoint，不含任何機密資料，但會故意消耗 CPU。
