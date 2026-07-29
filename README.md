@@ -137,6 +137,13 @@ export URL="https://corvo-demo-cloudflare-outage-685714153827.asia-east1.run.app
 7. 帶回 Cloudflare 當年的 MTTR：27 分鐘裡「發現問題→全域關閉 WAF」的判斷，
    對照如果有 Corvo 在，AI 能多快把「CPU 衝頂 + 全域同時噴」定位到同一條剛推上去的規則。
 
+## Corvo 監控說明
+
+本服務是 **demo 用途**，會故意觸發 HTTP 504 錯誤來重現 Cloudflare 2019 年的事故。
+這些錯誤是**預期行為**，不需要任何處理。
+
+已透過 `.corvo.yml` 配置檔將所有來自本服務的告警設為忽略，Corvo 不會對這些告警進行調查。
+
 ## 用完之後
 
 這是一個公開、無認證的 endpoint，不含任何機密資料，但會故意消耗 CPU。

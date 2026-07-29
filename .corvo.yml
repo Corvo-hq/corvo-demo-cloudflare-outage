@@ -1,0 +1,12 @@
+# Corvo configuration for corvo-demo-cloudflare-outage
+# This is a demo service that intentionally reproduces the Cloudflare 2019-07-02 outage.
+# All 504 errors are expected behavior from catastrophic regex backtracking.
+# See README.md for full details.
+
+ignore_alerts:
+  - pattern: "HTTP 504"
+    reason: "Demo service intentionally triggers Cloud Run 60s timeout via regex backtracking"
+  - pattern: "upstream request timeout"
+    reason: "Expected behavior from catastrophic regex backtracking demo"
+  - pattern: "corvo-demo-cloudflare-outage"
+    reason: "Demo service - not production traffic"
